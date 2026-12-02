@@ -5,7 +5,9 @@
  * Every number here comes from the same pure analytics the web app renders, so
  * a question asked through an agent and the same settings on the chart agree.
  * Nothing in this server places, modifies or cancels an order; it only reads
- * the public market-data stream, and needs no API key.
+ * market data. It does need a read-only MFP_API_KEY, since MFP's feed stopped
+ * being open — but being a Node process it sets the header itself and talks to
+ * MFP directly, so it needs none of the relay the browser does.
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -16,6 +18,7 @@ import type { SessionMode } from "../analytics/session.js";
 import { binanceSymbol, fetchOiHistory } from "../data/binance-oi.js";
 import { ALIASES, defaultSession, isTradFi, loadMarkets, marketLabel, type Market } from "../data/markets.js";
 import { ChartModel, type ViewMode } from "../model.js";
+import { MissingApiKey, apiKeyFromEnv } from "../data/ws-node.js";
 import { FeedPool } from "./feeds.js";
 import {
   dataQuality,
@@ -32,6 +35,15 @@ import {
   vaOf,
   type Px,
 } from "./shape.js";
+
+// A stack trace in an MCP client's log helps nobody; the one line does.
+try {
+  apiKeyFromEnv();
+} catch (e) {
+  if (!(e instanceof MissingApiKey)) throw e;
+  console.error(e.message);
+  process.exit(1);
+}
 
 const pool = new FeedPool();
 let cachedMarkets: Market[] | null = null;
@@ -137,7 +149,7 @@ server.registerTool(
   "list_markets",
   {
     description:
-      "List MyFundedPerps markets available on the public market-data stream. Optional query matches the symbol, the stream coin or a friendly alias such as NAS100.",
+      "List MyFundedPerps markets available on the market-data stream. Optional query matches the symbol, the stream coin or a friendly alias such as NAS100.",
     inputSchema: { query: z.string().optional().describe("case-insensitive substring, e.g. 'nas', 'gold', 'btc'") },
   },
   async ({ query }) => {

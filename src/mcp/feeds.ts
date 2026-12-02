@@ -10,6 +10,7 @@ import type { SessionMode } from "../analytics/session";
 import { MarketFeed } from "../data/feed";
 import type { Market } from "../data/markets";
 import { MarketStream } from "../data/stream";
+import { apiKeyFromEnv, authedSocket } from "../data/ws-node";
 
 const IDLE_MS = 120_000;
 const MAX_CONCURRENT_HISTORY = 2;
@@ -22,7 +23,10 @@ interface Entry {
 }
 
 export class FeedPool {
-  private stream = new MarketStream();
+  // Node can send the Authorization header MFP now requires, so this talks to
+  // MFP directly rather than through the relay the browser needs. It throws
+  // when MFP_API_KEY is missing, at startup, which is when to hear about it.
+  private stream = new MarketStream({ openSocket: authedSocket(apiKeyFromEnv()) });
   private entries = new Map<string, Entry>();
   private active = 0;
   private waiting: (() => void)[] = [];

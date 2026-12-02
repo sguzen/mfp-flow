@@ -1,8 +1,11 @@
 /**
  * End-to-end smoke test against the live MFP market-data stream (Node 22+).
  *
- *   npm run smoke            # 20 s, BTCUSDT (binance) + xyz:XYZ100 (hyperliquid)
- *   npm run smoke -- 60      # 60 s
+ *   MFP_API_KEY=... npm run smoke        # 20 s, BTCUSDT + xyz:XYZ100
+ *   MFP_API_KEY=... npm run smoke -- 60  # 60 s
+ *
+ * Node can send the key in the handshake header, so this goes straight to MFP
+ * rather than through the relay the browser needs.
  *
  * Connects, runs the exact MarketFeed used by the web app, then feeds the
  * result through the analytics and prints trade counts, dedupe stats,
@@ -16,6 +19,7 @@ import { sessionLabel, type SessionSpec } from "../src/analytics/session";
 import { MarketFeed } from "../src/data/feed";
 import type { Market } from "../src/data/markets";
 import { MarketStream } from "../src/data/stream";
+import { apiKeyFromEnv, authedSocket } from "../src/data/ws-node";
 
 const secs = Number(process.argv[2] ?? 20);
 const markets: Array<{ m: Market; session: SessionSpec }> = [
@@ -23,7 +27,7 @@ const markets: Array<{ m: Market; session: SessionSpec }> = [
   { m: { market_id: "hyperliquid|xyz:XYZ100", provider: "hyperliquid", symbol: "XYZ100", coin: "xyz:XYZ100", size_decimals: 4 }, session: { mode: "ny18" } },
 ];
 
-const stream = new MarketStream({ log: (...a) => console.log("[stream]", ...a) });
+const stream = new MarketStream({ openSocket: authedSocket(apiKeyFromEnv()), log: (...a) => console.log("[stream]", ...a) });
 stream.connect();
 const t0 = Date.now();
 const feeds = markets.map(({ m, session }) => {

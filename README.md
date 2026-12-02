@@ -1,12 +1,17 @@
 # mfp·flow
 
-**Live footprint, session volume profile and real aggressor delta for every [MyFundedPerps](https://myfundedperpetuals.com) market**, built on MFP's public market-data stream. No API key, no backend, no account needed. Open the page and read the auction.
+**Live footprint, session volume profile and real aggressor delta for every [MyFundedPerps](https://myfundedperpetuals.com) market**, built on MFP's market-data stream. No account needed, and no key in the browser — read the auction, nothing else.
+
+> [!IMPORTANT]
+> **MFP's feed is no longer open, so the app needs a small relay of yours.** As of December 2026 the market-data WebSocket answers `401 api_key_required` unless the handshake carries `Authorization: Bearer <api key>` — a **read-only** key is enough — and `/v1/markets` only sends CORS headers for MFP's own docs origin. A browser can do neither: a `WebSocket` cannot set request headers, and a page cannot read a cross-origin response that was not offered to its origin.
+>
+> One command fixes it: **[run the relay](#the-relay)**. It holds the key on your machine and hands the page an unauthenticated, CORS-open copy of the same feed. The key must never go in the frontend — the page is public, so anyone could read it.
 
 ### Three surfaces
 
 | | | |
 | - | - | - |
-| **Web app** | [**sguzen.github.io/mfp-flow**](https://sguzen.github.io/mfp-flow/) | Footprint, Profiles and TPO on any MFP market. Nothing to install. |
+| **Web app** | [**sguzen.github.io/mfp-flow**](https://sguzen.github.io/mfp-flow/) | Footprint, Profiles and TPO on any MFP market. Nothing to install in the browser; needs a [relay](#the-relay). |
 | **Chrome extension** | [**download the latest release**](https://github.com/sguzen/mfp-flow/releases/latest) | The same chart beside the MFP terminal, plus your account's entry, stop, target, liquidation and both breach lines. Read-only. |
 | **MCP server** | `npm run mcp:build` | Lets Claude or any MCP client ask about auction structure: naked POCs, value migration, initial balance, failed auctions. |
 
@@ -51,26 +56,90 @@ Hyperliquid keeps only about 5,000 one-minute candles (~3.5 days), so for HL mar
 
 Recorded trades are kept in your browser (IndexedDB), so reopening the page keeps your real-delta history. The live recorder reconciles exactly with the venue's 1m candle volume (see `npm run smoke`). Value areas built mostly from candle history are approximations of the true profile.
 
+## The relay
+
+MFP's market-data feed wants an API key in the WebSocket handshake, and a page cannot put
+one there — `WebSocket` has no way to set a request header, and even if it did, a static
+site is public, so the key would be readable by anyone who opened dev tools. The relay is
+the small server that closes that gap: it keeps the key, opens the upstream socket the way
+MFP wants it, and re-broadcasts to the browser with no auth at all.
+
+```bash
+MFP_API_KEY=... npm run relay
+# -> http://127.0.0.1:8788  (/v1/market-data, /v1/markets, /health)
+```
+
+Then paste `http://127.0.0.1:8788` into **Display -> Relay URL** in the app. That is the
+whole setup. (Already running the recorder? It serves the same two endpoints on its own
+port — one URL does both.)
+
+Create the key in MFP's **API Key Settings**. A **read-only** key is enough: the relay only
+ever reads market data, and nothing in this project places, modifies or cancels an order.
+
+| Env var | Default | |
+| - | - | - |
+| `MFP_API_KEY` | — | required; a read-only key is enough |
+| `MFP_RELAY_PORT` / `MFP_RELAY_HOST` | `8788` / `127.0.0.1` | loopback by default |
+| `MFP_RELAY_ORIGIN` | `*` | `Access-Control-Allow-Origin` |
+| `MFP_RELAY_MAX_CLIENTS` | `32` | concurrent feed clients |
+
+**What it does.** It is a proxy in the strict sense — frames pass through untouched, and so
+do close codes, so the app's `draining` handling, its reconnect backoff and its gap
+backfill all still mean what they meant when it spoke to MFP directly. One upstream socket
+per browser client, because the wire protocol numbers subscriptions and requests per
+connection and rewriting ids in both directions would mean owning the protocol forever.
+`/v1/markets` needs no key at all — MFP just won't offer it to your origin — so there the
+relay adds a CORS header and a 60-second cache, and serves the last good list, marked
+stale, if MFP is briefly away.
+
+**Where to run it.** An always-on desktop or a small VPS both work; loopback is the
+default. If you expose it, terminate TLS in front of it (the page needs `wss://` when it is
+served over `https://`), and remember that anyone who can reach it is spending your key's
+access — hence `MFP_RELAY_ORIGIN` and `MFP_RELAY_MAX_CLIENTS`. Nothing is hosted on your
+behalf.
+
+**If you deploy the page yourself,** bake the relay in so nothing has to be typed:
+
+```bash
+VITE_MFP_RELAY=https://relay.example.com npm run build
+```
+
+A relay URL is not a secret — the relay needs no auth from the browser. Only the key is,
+and it never leaves the relay. The build is checked for that: `tests/bundle-boundary.test.ts`
+walks the real import graph from `src/main.ts` and fails if anything the page loads can
+reach the key-reading module.
+
+A Cloudflare Worker is the obvious thing to reach for instead, and it is fine for the
+market-list half, but the feed half was not pursued: MFP refuses any handshake that does
+not negotiate `permessage-deflate`, and whether the Workers runtime offers that on an
+*outbound* socket is not something this repo can demonstrate. Node's `ws` does, which is
+what `relay/` uses. Node's own built-in `WebSocket` does not, which is why `ws` is a
+dependency.
+
 ## Run it
 
 ```bash
 npm install
 npm run dev        # http://localhost:5173
-npm test           # unit tests (value area, TPO, composite, bucketing, footprint, sessions, auction context, links, MCP shaping)
-npm run smoke      # 20 s against the live stream: trade counts, dedupe, trade-vs-candle reconciliation, POC/VA
+npm test           # unit tests (value area, TPO, composite, bucketing, footprint, sessions, auction context, links, relay, MCP shaping)
+MFP_API_KEY=... npm run relay    # the relay the browser needs (see above)
+MFP_API_KEY=... npm run smoke    # 20 s against the live stream: trade counts, dedupe, trade-vs-candle reconciliation, POC/VA
 npm run build      # static site in dist/, deployable to any static host (relative paths)
-npm run markets    # refresh the bundled market list
-npm run mcp:smoke  # build the MCP server and exercise every tool against live data
+npm run markets    # refresh the bundled market list (no key needed)
+MFP_API_KEY=... npm run mcp:smoke  # build the MCP server and exercise every tool against live data
 npm run ext:build  # the browser extension, into dist-ext/ (load unpacked in Chrome)
 ```
 
+`npm run dev` and `npm run build` need no key, and never should: the page gets its data
+from the relay.
+
 ## Ask it questions: the MCP server
 
-The same analytics are exposed over [MCP](https://modelcontextprotocol.io), so Claude Code, Claude Desktop or any MCP client can ask about auction structure on any MFP market. It needs no API key and it is **read-only** — nothing in this project places, modifies or cancels an order.
+The same analytics are exposed over [MCP](https://modelcontextprotocol.io), so Claude Code, Claude Desktop or any MCP client can ask about auction structure on any MFP market. It is **read-only** — nothing in this project places, modifies or cancels an order — but, like everything that reads the feed, it now needs a read-only `MFP_API_KEY`. Being a Node process it sets the header itself, so it talks to MFP directly and wants no relay.
 
 ```bash
 npm install && npm run mcp:build
-claude mcp add mfp-flow -- node "$PWD/dist-mcp/mfp-flow-mcp.js"
+claude mcp add mfp-flow --env MFP_API_KEY=... -- node "$PWD/dist-mcp/mfp-flow-mcp.js"
 ```
 
 Once published to npm this becomes `claude mcp add mfp-flow -- npx -y mfp-flow-mcp`. Then `/mcp` lists the server and four tools:
@@ -189,25 +258,34 @@ moment you opened the page. A machine that stays on can record continuously, and
 merges those minutes as **real** instead of estimating them from candles.
 
 ```bash
-MFP_MARKETS="binance|BTCUSDT,hyperliquid|xyz:XYZ100" npm run recorder
-# -> http://127.0.0.1:8787  (/minutes, /health)
+MFP_API_KEY=... MFP_MARKETS="binance|BTCUSDT,hyperliquid|xyz:XYZ100" npm run recorder
+# -> http://127.0.0.1:8787  (/minutes, /health, /v1/market-data, /v1/markets)
 ```
 
-Then paste that URL into **Display -> Recorder URL** in the app. Minutes it has are merged
-in as real before the candle fallback; where both the browser and the recorder saw the same
-minute, the one with more trades wins.
+Then paste that URL into **Display -> Recorder URL** in the app — and into **Relay URL**
+too, since this one process serves both. Minutes it has are merged in as real before the
+candle fallback; where both the browser and the recorder saw the same minute, the one with
+more trades wins.
 
 | Env var | Default | |
 | - | - | - |
+| `MFP_API_KEY` | — | required; a read-only key is enough |
 | `MFP_MARKETS` | BTCUSDT + XYZ100 | comma-separated market ids |
 | `MFP_PORT` / `MFP_HOST` | `8787` / `127.0.0.1` | loopback by default |
 | `MFP_DB` | `recorder.db` | SQLite file (`node:sqlite`, no native build) |
 | `MFP_RETENTION_DAYS` | `14` | older minutes are pruned |
+| `MFP_RELAY` | on | `0` to record only and serve no relay |
+| `MFP_RELAY_ORIGIN` | `*` | `Access-Control-Allow-Origin` for the relay endpoints |
 
 It runs the same `MarketFeed` the browser runs, with SQLite behind the app's own
 `Persistence` interface, so there is no second implementation of the footprint, the
-tradeId dedupe or the coverage tracking. It is read-only and keyless (public market data
-only), which is why `/minutes` serves open CORS.
+tradeId dedupe or the coverage tracking. It is read-only, and what it serves is public
+market data, which is why `/minutes` serves open CORS.
+
+**It is also a relay.** Since it already holds a key to read the feed, it serves
+`/v1/market-data` and `/v1/markets` on the same port, so one process and one URL cover
+both jobs: paste it into **Relay URL** as well as **Recorder URL**. `MFP_RELAY=0` turns
+that off and records only.
 
 **Hosting is yours to arrange.** An always-on desktop or a small VPS both work. If you
 expose it beyond loopback, put it behind something that terminates TLS, and note that
@@ -220,8 +298,8 @@ Everything on the chart is MFP's, with two deliberate exceptions that MFP does n
 
 | Host | What it provides | Whose data |
 | - | - | - |
-| `wss://api-stream.myfundedperpetuals.com` | trades, 1m candles, marketStats (mark, funding, **live open interest**) | MyFundedPerps |
-| `https://developers.myfundedperpetuals.com` | the market list (`/v1/markets`) | MyFundedPerps |
+| `wss://api-stream.myfundedperpetuals.com` | trades, 1m candles, marketStats (mark, funding, **live open interest**) | MyFundedPerps, through your relay |
+| `https://developers.myfundedperpetuals.com` | the market list (`/v1/markets`) | MyFundedPerps, through your relay |
 | `https://fapi.binance.com` | **open-interest history** | Binance, called directly |
 | `wss://fstream.binance.com` | **forced liquidations** | Binance, called directly |
 
@@ -243,8 +321,8 @@ account, and only when you have given it a key.
 
 ## How it uses MFP
 
-- `wss://api-stream.myfundedperpetuals.com/v1/market-data`. One multiplexed connection carries `trades`, `marketStats` (mark, OI, funding) and live `candles`. It also uses `candles.history` paging for backfill, reconnects with backoff and jitter, resubscribes, replaces itself on `draining`, and backfills gaps after reconnects.
-- `GET /v1/markets` for the market list. Its CORS policy only allows MFP's docs origin, so the app ships a snapshot (`npm run markets`) and uses the live list when the browser can read it.
+- `wss://api-stream.myfundedperpetuals.com/v1/market-data`. One multiplexed connection carries `trades`, `marketStats` (mark, OI, funding) and live `candles`. It also uses `candles.history` paging for backfill, reconnects with backoff and jitter, resubscribes, replaces itself on `draining`, and backfills gaps after reconnects. The browser reaches it through the relay; Node callers reach it directly with `MFP_API_KEY`.
+- `GET /v1/markets` for the market list. It needs no key, but its CORS policy only allows MFP's docs origin, so the browser reads it through the relay and falls back to a bundled snapshot (`npm run markets`) when there is none.
 
 ## Not affiliated with MyFundedPerps
 

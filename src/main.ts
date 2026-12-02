@@ -1,13 +1,19 @@
 /**
- * App shell: market picker + settings → MarketFeed (public MFP stream) →
- * ChartModel (pure analytics) → FootprintChart (canvas) + context panel.
- * No API key anywhere: everything comes from the public market-data socket.
+ * App shell: market picker + settings → MarketFeed (MFP stream, by way of a
+ * relay) → ChartModel (pure analytics) → FootprintChart (canvas) + context
+ * panel.
+ *
+ * No API key anywhere, and that is now a constraint rather than a boast: MFP's
+ * feed wants a key in the connection header, which a page cannot set, so the
+ * browser talks to a relay that holds the key instead. See data/endpoints.ts
+ * for what changed and relay/ for the server half.
  */
 import "./style.css";
 import { locationVsValue, valueRelation } from "./analytics/auction";
 import type { OiReading } from "./analytics/oi";
 import { decimalsFor, formatUnits, PRICE_SCALE } from "./analytics/price";
 import type { SessionMode } from "./analytics/session";
+import { builtInRelay, normaliseBase, relayStreamUrl } from "./data/endpoints";
 import { MarketFeed, type FeedChange } from "./data/feed";
 import { DEFAULT_MARKET_ID, defaultSession, isTradFi, loadMarkets, marketLabel, type Market } from "./data/markets";
 import { loadMinutes, saveMinutes } from "./data/persist";
@@ -50,10 +56,15 @@ interface UiSettings {
   liquidations: boolean;
   /** optional recorder service base URL (see recorder/) */
   recorderUrl: string;
+  /** relay base URL; without one there is no live data at all (see relay/) */
+  relayUrl: string;
   theme: "dark" | "light";
   panel: boolean;
 }
 const KEY = "mfp-flow:ui:v1";
+/** Why the chart is empty when nobody has set a relay up. */
+const NO_RELAY =
+  "No relay configured, so there is no live data. MFP's market-data feed now needs an API key in the connection header, which a web page cannot send and must never hold. Run the relay (see the README), then paste its URL into Display → Relay URL.";
 const defaults: UiSettings = {
   market: DEFAULT_MARKET_ID,
   view: "footprint",
@@ -71,18 +82,26 @@ const defaults: UiSettings = {
   lower: "cvd",
   liquidations: true,
   recorderUrl: "",
+  relayUrl: "",
   theme: "dark",
   panel: true,
 };
 function loadUi(): UiSettings {
+  // a relay baked in at build time is the fallback, not an override: someone
+  // who typed their own relay keeps it, and someone who has none gets this one
+  const baked = builtInRelay();
   try {
     const raw = localStorage.getItem(KEY);
-    if (raw) return { ...defaults, ...JSON.parse(raw) };
+    if (raw) {
+      const saved = { ...defaults, ...JSON.parse(raw) } as UiSettings;
+      if (!normaliseBase(saved.relayUrl ?? "")) saved.relayUrl = baked;
+      return saved;
+    }
   } catch {
     /* storage blocked */
   }
   const light = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches;
-  return { ...defaults, theme: light ? "light" : "dark" };
+  return { ...defaults, relayUrl: baked, theme: light ? "light" : "dark" };
 }
 function saveUi() {
   try {
@@ -198,7 +217,7 @@ const empty = document.createElement("div");
 empty.className = "empty";
 host.appendChild(empty);
 
-const stream = new MarketStream();
+const stream = new MarketStream({ url: relayStreamUrl(ui.relayUrl) });
 stream.connect();
 
 let markets: Market[] = [];
@@ -232,7 +251,8 @@ stream.onStatus((s) => {
   const txt = elStatus.querySelector(".txt")!;
   if (s.state === "open") txt.textContent = `live${s.rttMs != null ? ` · ${Math.round(s.rttMs)} ms` : ""}`;
   else if (s.state === "reconnecting") txt.textContent = `reconnecting${s.attempt ? ` (#${s.attempt})` : ""}…`;
-  else txt.textContent = s.state;
+  // "idle" on its own tells the reader nothing; the message says what is missing
+  else txt.textContent = s.message && s.state === "idle" ? s.message : s.state;
 });
 
 // ---------- rebuild loop (throttled) ----------
@@ -330,7 +350,8 @@ function showEmpty() {
   }
   empty.style.display = "grid";
   const h = feed?.history;
-  if (feed?.error) empty.textContent = `Couldn't load ${market ? marketLabel(market) : "market"}: ${feed.error}`;
+  if (!normaliseBase(ui.relayUrl)) empty.textContent = "No relay configured — no live data. See Display → Relay URL.";
+  else if (feed?.error) empty.textContent = `Couldn't load ${market ? marketLabel(market) : "market"}: ${feed.error}`;
   else if (h?.state === "error") empty.textContent = `History unavailable (${h.message ?? "error"}). Waiting for live trades…`;
   else empty.textContent = `Loading ${market ? marketLabel(market) : ""} history…`;
 }
@@ -518,6 +539,21 @@ elLower.addEventListener("change", () => {
   ui.lower = elLower.value as "cvd" | "oi";
   saveUi();
   schedule();
+});
+
+const elRelay = $<HTMLInputElement>("optRelay");
+elRelay.value = ui.relayUrl;
+elRelay.addEventListener("change", () => {
+  ui.relayUrl = normaliseBase(elRelay.value);
+  elRelay.value = ui.relayUrl;
+  saveUi();
+  stream.setUrl(relayStreamUrl(ui.relayUrl));
+  // the market list comes through the relay too, so re-read it and restart the
+  // feed on the new socket
+  void (async () => {
+    await loadMarketList();
+    await selectMarket(market?.market_id ?? ui.market);
+  })();
 });
 
 const elRecorder = $<HTMLInputElement>("optRecorder");
@@ -861,12 +897,17 @@ window.addEventListener("pagehide", () => void feed?.flushPersist());
 // ---------- context panel ----------
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
+/** The one thing worth saying before anything else: there is no feed. */
+function relayBanner(): string {
+  return normaliseBase(ui.relayUrl) ? "" : `<div class="banner">${esc(NO_RELAY)}</div>`;
+}
+
 function renderPanel() {
   if (!panelOpen) return;
   const f = feed;
   const m = market;
   if (!f || !m) {
-    elPanel.innerHTML = `<p class="none">Loading markets…</p>`;
+    elPanel.innerHTML = relayBanner() || `<p class="none">Loading markets…</p>`;
     return;
   }
   const row = model.settings.rowUnits;
@@ -881,6 +922,7 @@ function renderPanel() {
   const ctx = model.ctx;
   const parts: string[] = [];
 
+  parts.push(relayBanner());
   if (marketsNote && markets.length && f.history.state !== "done" && !model.bars.length) parts.push(`<div class="banner">${esc(marketsNote)}</div>`);
   if (recorderNote) parts.push(`<p class="note">Recorder: ${esc(recorderNote)}</p>`);
   if (oiNote) parts.push(`<p class="note">Open interest: ${esc(oiNote)}</p>`);
@@ -1013,7 +1055,7 @@ function renderPanel() {
     <span class="sw" style="background:var(--c-naked)"></span><span>naked POC</span>
   </div>`);
 
-  parts.push(`<p class="note">Footprint and delta are real from the moment this page starts recording (kept in your browser). Older bars are rebuilt from 1-minute candles and shown hatched. Markers describe auction structure — context, not trade signals. Data: MyFundedPerps public market-data stream. Not affiliated with MyFundedPerps.</p>`);
+  parts.push(`<p class="note">Footprint and delta are real from the moment this page starts recording (kept in your browser). Older bars are rebuilt from 1-minute candles and shown hatched. Markers describe auction structure — context, not trade signals. Data: MyFundedPerps' market-data stream, read through your own relay — MFP requires an API key for it, and this page never holds one. Not affiliated with MyFundedPerps.</p>`);
   if (isTradFi(m)) parts.push(`<p class="note">TradFi perp: session defaults to the 18:00 ET (CME-style) day.</p>`);
   elPanel.innerHTML = parts.join("");
 }
@@ -1024,7 +1066,19 @@ async function boot() {
   elRow.innerHTML = "<option>—</option>";
   elRow.disabled = true;
   renderPanel();
-  const list = await loadMarkets();
+  await loadMarketList();
+  const fromHost = embed.embed ? matchMarket({ symbol: embed.symbol ?? "", tradfi: embed.tradfi }, markets) : null;
+  await selectMarket(fromHost?.market_id ?? marketFromToken(markets, bootLink.market) ?? ui.market);
+  // the terminal may be on something the stream does not carry: say so rather
+  // than silently charting whatever was loaded last
+  embedNote(embed.embed && embed.symbol && !fromHost ? `No stream market for “${embed.symbol}” — pick one above.` : null);
+  void initAccounts();
+  helpOnView(ui.view);
+}
+
+/** The market picker's contents. Re-read when the relay changes. */
+async function loadMarketList() {
+  const list = await loadMarkets({ relay: ui.relayUrl });
   markets = list.markets;
   marketsNote = list.note;
   const featured = markets.filter((x) => ["binance|BTCUSDT", "binance|ETHUSDT", "hyperliquid|xyz:XYZ100", "hyperliquid|xyz:GOLD", "hyperliquid|xyz:SP500", "binance|SOLUSDT"].includes(x.market_id));
@@ -1035,13 +1089,6 @@ async function boot() {
     `<optgroup label="Featured">${featured.map(opt).join("")}</optgroup>` +
     `<optgroup label="Indices, metals, stocks & FX">${tradfi.map(opt).join("")}</optgroup>` +
     `<optgroup label="Crypto">${crypto.map(opt).join("")}</optgroup>`;
-  const fromHost = embed.embed ? matchMarket({ symbol: embed.symbol ?? "", tradfi: embed.tradfi }, markets) : null;
-  await selectMarket(fromHost?.market_id ?? marketFromToken(markets, bootLink.market) ?? ui.market);
-  // the terminal may be on something the stream does not carry: say so rather
-  // than silently charting whatever was loaded last
-  embedNote(embed.embed && embed.symbol && !fromHost ? `No stream market for “${embed.symbol}” — pick one above.` : null);
-  void initAccounts();
-  helpOnView(ui.view);
 }
 
 // periodic repaint so the "now" edge and clocks move even when quiet

@@ -15,7 +15,8 @@
     "mcp:smoke": "npm run mcp:build && tsx scripts/mcp-smoke.ts",
     "ext:build": "node scripts/make-panel.mjs && vite build --config vite.ext.config.ts && esbuild extension/background.ts --bundle --format=esm --target=chrome120 --outfile=dist-ext/background.js && esbuild extension/content.ts --bundle --format=iife --target=chrome120 --outfile=dist-ext/content.js && cp extension/manifest.json dist-ext/manifest.json",
     "ext:zip": "npm run ext:build && rm -rf .pack && mkdir -p .pack/mfp-flow-extension && cp -r dist-ext/. .pack/mfp-flow-extension/ && (cd .pack && zip -qr ../mfp-flow-extension.zip mfp-flow-extension) && rm -rf .pack && unzip -l mfp-flow-extension.zip | tail -3",
-    "recorder": "tsx recorder/server.ts"
+    "recorder": "tsx recorder/server.ts",
+    "relay": "tsx relay/server.ts"
   },
   "keywords": [],
   "author": "SiS",
@@ -23,6 +24,7 @@
   "devDependencies": {
     "@types/chrome": "^0.3.4",
     "@types/node": "^26.6.4",
+    "@types/ws": "^8.18.2",
     "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
@@ -35,6 +37,7 @@
     "@fontsource/ibm-plex-mono": "^5.3.0",
     "@fontsource/ibm-plex-sans-condensed": "^5.3.0",
     "@modelcontextprotocol/sdk": "^1.32.0",
+    "ws": "^8.23.1",
     "zod": "^4.6.5"
   },
   "bin": {

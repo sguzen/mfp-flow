@@ -1,16 +1,23 @@
 /**
- * Minimal, dependency-free client for the MFP public market-data WebSocket.
- * Works in browsers and Node 22+ (global WebSocket).
+ * Minimal, dependency-free client for the MFP market-data WebSocket.
  *
  *  - one multiplexed socket; subscriptions are re-established after reconnect
  *  - exponential backoff with full jitter, capped; resets after a healthy connection
  *  - `draining` → connect a replacement, resubscribe, then close the old socket
  *  - one-shot requests (candles.history, ping) with timeouts and a concurrency cap
  *    (the server allows at most 4 in-flight history requests per connection)
- *  - never sends any credential: market data is public
+ *  - carries no credential of its own
+ *
+ * That last point is now a constraint rather than a boast. MFP's feed wants an
+ * API key in the handshake header, which a page cannot set, so in the browser
+ * this points at a relay that holds the key instead (`url`, and `setUrl` when
+ * the user changes it). In Node, pass `openSocket: authedSocket(key)` from
+ * `ws-node.ts` to reach MFP directly. See `endpoints.ts`.
  */
+import { UPSTREAM_STREAM_URL } from "./endpoints";
 
-export const MARKET_DATA_URL = "wss://api-stream.myfundedperpetuals.com/v1/market-data";
+/** Shown in the status when there is no relay to connect to. */
+export const NO_URL = "no relay configured";
 
 export type Channel = "ticks" | "books" | "trades" | "candles" | "marketStats" | "status";
 
@@ -74,10 +81,17 @@ export class RequestError extends Error {
   }
 }
 
-type Socket = WebSocket;
+export type Socket = WebSocket;
 
 export interface StreamOptions {
+  /** empty means "nowhere to connect": the stream stays idle instead of looping */
   url?: string;
+  /**
+   * How to open a socket. The browser default is all a page can do; Node
+   * callers pass `authedSocket(key)` to add the Authorization header and the
+   * compression MFP requires (see `ws-node.ts`).
+   */
+  openSocket?: (url: string) => Socket;
   maxHistoryInFlight?: number;
   requestTimeoutMs?: number;
   pingEveryMs?: number;
@@ -89,7 +103,8 @@ export interface StreamOptions {
 }
 
 export class MarketStream {
-  readonly url: string;
+  private wsUrl: string;
+  private readonly openSocket: (url: string) => Socket;
   private ws: Socket | null = null;
   private oldWs: Socket | null = null;
   private nextId = 1;
@@ -103,7 +118,7 @@ export class MarketStream {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private closedByUser = false;
   private listeners = new Set<(s: StreamStatus) => void>();
-  private opts: Required<Omit<StreamOptions, "url" | "log">>;
+  private opts: Required<Omit<StreamOptions, "url" | "openSocket" | "log">>;
   private log: (...a: unknown[]) => void;
   status: StreamStatus = {
     state: "idle",
@@ -116,7 +131,8 @@ export class MarketStream {
   };
 
   constructor(opts: StreamOptions = {}) {
-    this.url = opts.url ?? MARKET_DATA_URL;
+    this.wsUrl = (opts.url ?? UPSTREAM_STREAM_URL).trim();
+    this.openSocket = opts.openSocket ?? ((url) => new WebSocket(url));
     this.opts = {
       maxHistoryInFlight: opts.maxHistoryInFlight ?? 2,
       requestTimeoutMs: opts.requestTimeoutMs ?? 25_000,
@@ -139,8 +155,47 @@ export class MarketStream {
     for (const fn of this.listeners) fn(this.status);
   }
 
+  get url(): string {
+    return this.wsUrl;
+  }
+
+  /**
+   * Point the stream somewhere else — the user edited the relay URL.
+   *
+   * Reconnects straight away rather than waiting out the backoff: this is a
+   * deliberate change, not a flaky network. Active subscriptions come back by
+   * the ordinary path, since every socket re-sends them on open. An empty URL
+   * parks the stream in `idle` with a message, which is the honest state for a
+   * page that has nowhere to get data from.
+   */
+  setUrl(url: string): void {
+    const next = url.trim();
+    if (next === this.wsUrl) return;
+    this.wsUrl = next;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.stopPing();
+    const ws = this.ws;
+    // cleared first, so this socket's own onclose sees itself as stale and does
+    // not schedule a reconnect to the URL we just left
+    this.ws = null;
+    try {
+      ws?.close(1000, "relay changed");
+    } catch {
+      /* ignore */
+    }
+    this.setStatus({ attempt: 0, message: undefined, connectedAt: null });
+    if (this.closedByUser) return;
+    if (next) this.open(false);
+    else this.setStatus({ state: "idle", message: NO_URL });
+  }
+
   connect(): void {
     this.closedByUser = false;
+    if (!this.wsUrl) {
+      this.setStatus({ state: "idle", message: NO_URL });
+      return;
+    }
     if (this.ws) return;
     this.open(false);
   }
@@ -167,7 +222,7 @@ export class MarketStream {
     this.setStatus({ state: replacement ? this.status.state : this.status.attempt > 0 ? "reconnecting" : "connecting" });
     let ws: Socket;
     try {
-      ws = new WebSocket(this.url);
+      ws = this.openSocket(this.wsUrl);
     } catch (e) {
       this.scheduleReconnect(String(e));
       return;
@@ -238,6 +293,10 @@ export class MarketStream {
 
   private scheduleReconnect(msg: string) {
     if (this.closedByUser || this.reconnectTimer) return;
+    if (!this.wsUrl) {
+      this.setStatus({ state: "idle", message: NO_URL });
+      return;
+    }
     const attempt = this.status.attempt + 1;
     const cap = Math.min(this.opts.backoffMaxMs, this.opts.backoffBaseMs * 2 ** Math.min(attempt, 10));
     const delay = Math.round(cap / 2 + Math.random() * (cap / 2)); // "equal jitter"

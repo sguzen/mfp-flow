@@ -354,10 +354,10 @@ export class FootprintChart {
     ctx.fillStyle = P.bg;
     ctx.fillRect(0, 0, L.w, L.h);
     this.latestBtn.classList.toggle("show", !this.follow || this.scroll > 0.5);
-    if (!m || !this.n) {
-      this.drawEmpty();
-      return;
-    }
+    // nothing to draw: the .empty overlay in the DOM says why — loading, no
+    // relay, a failed history — and a second line of canvas text underneath it
+    // only ever landed on top of that one
+    if (!m || !this.n) return;
     if (this.follow) this.scroll = 0;
     this.clampScroll();
     if (this.autoY) this.autoFitY();
@@ -404,15 +404,6 @@ export class FootprintChart {
     this.drawFrame();
     this.drawLegend();
     this.drawCrosshair();
-  }
-
-  private drawEmpty() {
-    const ctx = this.ctx;
-    ctx.fillStyle = this.pal.dim;
-    ctx.font = `13px ${SANS}`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("Connecting to MFP market data…", this.L.w / 2, this.L.h / 2);
   }
 
   private drawFrame() {

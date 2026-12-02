@@ -13,13 +13,22 @@
  * app's own Persistence interface, so there is no second implementation of the
  * footprint, the dedupe or the coverage tracking.
  *
- * Read-only and keyless: it touches the public market-data stream only.
+ * Read-only, but no longer keyless: MFP's feed now wants an API key in the
+ * handshake, so this needs MFP_API_KEY (a read-only key is enough). Being a
+ * process that already holds the key, it also serves the relay the browser
+ * needs — /v1/market-data and /v1/markets on this same port — so one command
+ * covers both jobs. MFP_RELAY=0 turns that off and records only.
+ *
+ * Either way what it serves is public market data: no account data passes
+ * through it, and the key never leaves it.
  */
 import { createServer } from "node:http";
+import { createRelay } from "../relay/relay.js";
 import { MarketFeed } from "../src/data/feed.js";
 import { loadMarkets, type Market } from "../src/data/markets.js";
 import { encodeMinute } from "../src/data/recorder-wire.js";
 import { MarketStream } from "../src/data/stream.js";
+import { MissingApiKey, apiKeyFromEnv, authedSocket } from "../src/data/ws-node.js";
 import { RecorderStore, DAY } from "./store.js";
 
 const PORT = Number(process.env.MFP_PORT ?? 8787);
@@ -31,9 +40,24 @@ const WANT = (process.env.MFP_MARKETS ?? "binance|BTCUSDT,hyperliquid|xyz:XYZ100
 /** the app can only ask for what we keep */
 const MAX_RANGE = (RETENTION_DAYS + 1) * DAY;
 
+let apiKey: string;
+try {
+  apiKey = apiKeyFromEnv();
+} catch (e) {
+  if (!(e instanceof MissingApiKey)) throw e;
+  console.error(e.message);
+  process.exit(1);
+}
+
 const store = new RecorderStore(DB, RETENTION_DAYS);
-const stream = new MarketStream();
+// this process holds the key, so it talks to MFP directly
+const stream = new MarketStream({ openSocket: authedSocket(apiKey) });
 const feeds = new Map<string, MarketFeed>();
+/** the browser cannot reach MFP by itself any more; see relay/relay.ts */
+const relay =
+  process.env.MFP_RELAY === "0"
+    ? null
+    : createRelay({ apiKey, allowOrigin: process.env.MFP_RELAY_ORIGIN, log: (...a) => console.log("[relay]", ...a) });
 
 async function start() {
   const { markets } = await loadMarkets();
@@ -61,6 +85,7 @@ async function start() {
     feed.start().catch((e) => console.error(`[${m.coin}] start failed:`, (e as Error).message));
   }
   console.log(`recording ${chosen.map((m) => m.market_id).join(", ")} -> ${DB} (${RETENTION_DAYS}d retention)`);
+  if (relay) console.log("relaying MFP's feed for the browser on this port (MFP_RELAY=0 to turn that off)");
 
   setInterval(() => {
     const dropped = store.prune();
@@ -81,6 +106,7 @@ const json = (res: import("node:http").ServerResponse, code: number, body: unkno
 };
 
 const server = createServer((req, res) => {
+  if (relay?.handle(req, res)) return;
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   if (req.method === "OPTIONS") {
     res.writeHead(204, { "access-control-allow-origin": "*", "access-control-allow-headers": "*" });
@@ -95,6 +121,7 @@ const server = createServer((req, res) => {
       stream: stream.status.state,
       retention_days: RETENTION_DAYS,
       stored: store.stats(),
+      relay: relay ? relay.stats() : null,
     });
   }
 
@@ -119,9 +146,15 @@ const server = createServer((req, res) => {
   return json(res, 404, { error: "not found" });
 });
 
+server.on("upgrade", (req, socket, head) => {
+  if (relay?.upgrade(req, socket, head)) return;
+  socket.destroy();
+});
+
 const shutdown = () => {
   console.log("\nstopping…");
   for (const f of feeds.values()) f.stop();
+  relay?.close();
   server.close();
   setTimeout(() => {
     store.close();
@@ -136,8 +169,11 @@ server.on("error", (e: NodeJS.ErrnoException) => {
   if (e.code === "EADDRINUSE") console.error(`port ${PORT} is already in use - set MFP_PORT to another port.`);
   else console.error("http server error:", e.message);
   for (const f of feeds.values()) f.stop();
+  relay?.close();
   process.exit(1);
 });
 
 await start();
-server.listen(PORT, HOST, () => console.log(`http://${HOST}:${PORT}  (/minutes, /health)`));
+server.listen(PORT, HOST, () =>
+  console.log(`http://${HOST}:${PORT}  (/minutes, /health${relay ? ", /v1/market-data, /v1/markets" : ""})`),
+);

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>mfp·flow — footprint & volume profile</title>
-    <meta name="description" content="Live footprint, session volume profile and real aggressor delta for every MyFundedPerps market, straight from MFP's public market-data stream." />
+    <meta name="description" content="Live footprint, session volume profile and real aggressor delta for every MyFundedPerps market, from MFP's market-data stream by way of a relay you run." />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -69,6 +69,9 @@
           </label>
           <label class="inline">Lower pane
             <select id="optLower"><option value="cvd">CVD</option><option value="oi">ΔOI / open interest</option></select>
+          </label>
+          <label class="stack">Relay URL <span class="hint">required for live data · keeps the MFP API key off this page</span>
+            <input id="optRelay" type="url" inputmode="url" placeholder="http://localhost:8787" autocomplete="off" spellcheck="false" />
           </label>
           <label class="stack">Recorder URL <span class="hint">optional · merges recorded trades as real</span>
             <input id="optRecorder" type="url" inputmode="url" placeholder="http://localhost:8787" autocomplete="off" spellcheck="false" />

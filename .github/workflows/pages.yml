@@ -29,8 +29,17 @@ jobs:
       - run: npm ci
       # the analytics core is pure and unit-tested: don't ship a red build
       - run: npm test
-      # `npm run build` typechecks (tsc --noEmit) before vite build
+      # `npm run build` typechecks (tsc --noEmit) before vite build.
+      #
+      # MFP's feed needs an API key the browser cannot send, so the deployed
+      # page reads it through a relay. Set the repository variable MFP_RELAY to
+      # your relay's base URL and the page ships pointing at it; leave it unset
+      # and visitors paste their own into Display -> Relay URL. This is a
+      # *variable*, not a secret: a relay URL is public by nature, and the key
+      # itself must never reach a build of the frontend.
       - run: npm run build
+        env:
+          VITE_MFP_RELAY: ${{ vars.MFP_RELAY }}
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

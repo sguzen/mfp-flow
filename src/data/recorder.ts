@@ -12,7 +12,10 @@
  */
 import type { Segment } from "../analytics/footprint";
 import type { MinuteFP } from "../analytics/types";
+import { normaliseBase } from "./endpoints";
 import { decodeMinutes } from "./recorder-wire";
+
+export { normaliseBase };
 
 export interface Restored {
   minutes: MinuteFP[];
@@ -37,10 +40,6 @@ export function mergeRestored(a: Restored | null, b: Restored | null): Restored 
     minutes: [...byT.values()].sort((x, y) => x.t - y.t),
     segments: [...a.segments, ...b.segments],
   };
-}
-
-export function normaliseBase(url: string): string {
-  return url.trim().replace(/\/+$/, "");
 }
 
 export interface RecorderResult {
